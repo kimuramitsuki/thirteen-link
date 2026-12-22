@@ -1,0 +1,213 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>サーティーン・リンク</title>
+<style>
+:root{--bg:#12303a;--panel:#1b4350;--card:#eef3ee;--ink:#10232a;--text:#e6f0ee;--gold:#f0c255}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font-family:"Hiragino Maru Gothic ProN","Yu Gothic UI",sans-serif;padding:14px;max-width:1000px;margin-inline:auto}
+h1{font-size:1.3rem;margin:0 0 10px}
+button,input{font:inherit;padding:8px 14px;border-radius:6px;border:1px solid var(--gold);background:var(--panel);color:var(--text)}
+button{cursor:pointer}button:disabled{opacity:.35;cursor:default}
+button:focus-visible{outline:3px solid #fff}
+#board{display:grid;grid-template-columns:repeat(13,1fr);gap:4px;margin:14px 0}
+@media(max-width:640px){#board{grid-template-columns:repeat(5,1fr)}}
+.card,.slot{aspect-ratio:2/3;border-radius:7px;display:flex;flex-direction:column;align-items:center;justify-content:center;font-weight:700;font-size:1.2rem;padding:0}
+.card{background:var(--card);color:var(--ink);border:2px solid var(--card)}
+.slot{border:2px dashed #5d8893;background:none;color:#8fb5bd}
+.slot.ok{border:2px solid var(--gold);color:var(--gold)}
+.sel{outline:4px solid var(--gold);transform:translateY(-5px)}
+.hand{background:var(--panel);border-radius:10px;padding:10px;margin:8px 0}
+.hand.turn{box-shadow:0 0 0 2px var(--gold)}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:6px}
+.row .card{width:62px}
+#msg{min-height:1.5em}
+details{margin-top:16px;line-height:1.8}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<h1>サーティーン・リンク</h1>
+<div id="lobby">
+  <div class="row"><button id="host">部屋を作る</button><input id="code" placeholder="部屋コード" maxlength="6" size="10"><button id="join">参加する</button><button id="cpu">CPUと対戦</button><button id="local">この端末で2人対戦</button></div>
+</div>
+<p id="msg" role="status"></p>
+<div id="game" hidden>
+  <div class="hand" id="h1"></div>
+  <div id="board"></div>
+  <div class="hand" id="h0"></div>
+  <div class="row"><button id="trade">選んだ札を交換（-1点）</button><button id="dump">手札を全部捨てて手番終了</button><button id="again" hidden>もう一度遊ぶ</button></div>
+</div>
+<details><summary>遊び方</summary>
+手札を1枚選び、同じ数字の枠に置きます。ジョーカー（J★）はどの空き枠にも置けます。<br>
+得点：左右を札に挟まれていなければ2点。挟まれていて距離が違えば4点、同じなら7点。<br>
+盤上のジョーカーは、その枠の数字の札と交換して手札に回収できます（0点、手番終了）。<br>
+交換は1点で、1手番に4回まで。引いた直後の札は交換できません。<br>
+置ける札がなければ、手札を全部捨てて4枚引き直せます。13枠が埋まったら終了です。
+</details>
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script>
+const $=id=>document.getElementById(id);
+const RANK=['A','2','3','4','5','6','7','8','9','10','J','Q','K'];
+const SUIT=[['▲','#c0362c'],['●','#b0475f'],['♣','#1f5fa8'],['◆','#27727a']];
+const PREFIX='thirteen-link-v1-';
+let S=null,me=0,mode='',peer=null,conn=null,sel=null;
+
+function shuffle(a){for(let i=a.length-1;i>0;i--){const j=Math.random()*(i+1)|0;[a[i],a[j]]=[a[j],a[i]]}return a}
+function draw(s){if(!s.deck.length){s.deck=shuffle(s.pile);s.pile=[]}return s.deck.pop()}
+function newGame(){
+  const deck=[];let id=0;
+  for(let u=0;u<4;u++)for(let r=0;r<13;r++)deck.push({id:id++,r,u});
+  for(let i=0;i<4;i++)deck.push({id:id++,r:13,u:0});
+  shuffle(deck);
+  const s={deck,pile:[],board:Array(13).fill(null),hands:[[],[]],score:[0,0],turn:Math.random()*2|0,trades:0,fresh:[],over:false,note:'対戦開始'};
+  for(let p=0;p<2;p++)for(let i=0;i<4;i++)s.hands[p].push(draw(s));
+  let c=draw(s);while(c.r===13){s.deck.unshift(c);c=draw(s)}
+  s.board[c.r]=c;return s;
+}
+function points(board,n){
+  let l=n-1,r=n+1;
+  while(l>=0&&!board[l])l--;
+  while(r<13&&!board[r])r++;
+  if(l<0||r>12)return 2;
+  return n-l===r-n?7:4;
+}
+const fits=(s,c,n)=>!s.board[n]&&(c.r===13||c.r===n);
+const captures=(s,c,n)=>c.r===n&&s.board[n]&&s.board[n].r===13;
+const canPlace=(s,p)=>s.hands[p].some(c=>s.board.some((_,n)=>fits(s,c,n)));
+function endTurn(s){s.turn^=1;s.trades=0;s.fresh=[]}
+
+// ホスト（または1台対戦）だけがルールを適用する
+function act(p,a){
+  const s=S;if(!s||!a||s.over||s.turn!==p)return;
+  const h=s.hands[p],i=h.findIndex(c=>c.id===a.id),c=h[i],who=`プレイヤー${p+1}`;
+  if(a.type==='play'){
+    const n=a.slot;if(!c||!Number.isInteger(n)||n<0||n>12)return;
+    if(fits(s,c,n)){
+      const pt=points(s.board,n);s.score[p]+=pt;s.board[n]=c;h.splice(i,1);h.push(draw(s));
+      s.note=`${who}が${RANK[n]}の枠に置いて${pt}点`;
+    }else if(captures(s,c,n)){
+      h[i]=s.board[n];s.board[n]=c;s.note=`${who}がジョーカーを回収`;
+    }else return;
+    if(s.board.every(Boolean))s.over=true;else endTurn(s);
+  }else if(a.type==='trade'){
+    if(!c||s.score[p]<1||s.trades>=4||s.fresh.includes(c.id)||!(s.deck.length+s.pile.length))return;
+    const d=draw(s);h[i]=d;s.pile.push(c);s.fresh.push(d.id);s.score[p]--;s.trades++;s.note=`${who}が1枚交換`;
+  }else if(a.type==='dump'){
+    if(canPlace(s,p))return;
+    s.pile.push(...h.splice(0));while(h.length<4)h.push(draw(s));
+    s.note=`${who}が手札を引き直した`;endTurn(s);
+  }else return;
+  sync();
+}
+function sync(){
+  sel=null;if(conn&&conn.open)conn.send(S);render();
+  clearTimeout(timer);
+  if(mode==='cpu'&&!S.over&&S.turn===1)timer=setTimeout(cpuMove,1200);
+}
+let timer;
+// 相手の手札は公開情報なので、置いた後に相手が取れる最高点を差し引いて選ぶ
+function cpuMove(){
+  const s=S,h=s.hands[1];let best=null;
+  const reply=board=>Math.max(0,...s.hands[0].flatMap(c=>board.map((b,n)=>fits({board},c,n)?points(board,n):0)));
+  for(const c of h)for(let n=0;n<13;n++){
+    const place=fits(s,c,n);
+    if(!place&&!captures(s,c,n))continue;
+    const board=s.board.slice();board[n]=c;
+    let v=(place?points(s.board,n):3)-0.8*reply(board);
+    if(c.r===13)v-=3; // ジョーカーは温存する
+    if(!best||v>best.v)best={v,a:{type:'play',id:c.id,slot:n}};
+  }
+  if(best)return act(1,best.a);
+  const dead=h.find(c=>c.r<13&&s.board[c.r]&&!s.fresh.includes(c.id));
+  if(dead&&s.score[1]>=3&&s.trades<2&&s.deck.length+s.pile.length)return act(1,{type:'trade',id:dead.id});
+  act(1,{type:'dump'});
+}
+function send(a){if(mode==='guest'){conn.send(a);sel=null}else act(mode==='local'?S.turn:0,a)}
+
+function face(c){
+  const el=document.createElement('button');el.className='card';
+  const joker=c.r===13;
+  el.style.color=joker?'#7a3fa0':SUIT[c.u][1];
+  el.textContent=joker?'J★':RANK[c.r]+SUIT[c.u][0];
+  return el;
+}
+function render(){
+  if(!S)return;
+  $('game').hidden=false;$('lobby').hidden=true;
+  const active=!S.over&&(mode==='local'||S.turn===me);
+  const hand=active?S.hands[S.turn]:[];
+  const chosen=hand.find(c=>c.id===sel);
+  for(let p=0;p<2;p++){
+    const box=$(mode!=='local'&&me===1?'h'+(1-p):'h'+p);
+    box.className='hand'+(!S.over&&S.turn===p?' turn':'');
+    const title=document.createElement('strong');
+    title.textContent=`${mode==='cpu'&&p===1?'CPU':`プレイヤー${p+1}`}${mode!=='local'&&p===me?'（あなた）':''}　${S.score[p]}点`;
+    const row=document.createElement('div');row.className='row';
+    for(const c of S.hands[p]){
+      const el=face(c);el.disabled=!(active&&S.turn===p);
+      if(c.id===sel)el.classList.add('sel');
+      el.onclick=()=>{sel=sel===c.id?null:c.id;render()};
+      row.append(el);
+    }
+    box.replaceChildren(title,row);
+  }
+  $('board').replaceChildren(...S.board.map((b,n)=>{
+    const ok=chosen&&(fits(S,chosen,n)||captures(S,chosen,n));
+    const el=b?face(b):document.createElement('button');
+    if(!b){el.className='slot';el.textContent=RANK[n]}
+    if(b&&b.r===13)el.textContent=RANK[n]+'★';
+    if(ok){el.classList.add(b?'sel':'ok');if(!b){const t=document.createElement('small');t.textContent=`+${points(S.board,n)}`;el.append(t)}}
+    el.disabled=!ok;if(b&&!ok)el.style.opacity=1;
+    el.onclick=()=>send({type:'play',id:sel,slot:n});
+    return el;
+  }));
+  $('trade').disabled=!chosen||S.score[S.turn]<1||S.trades>=4||S.fresh.includes(sel);
+  $('dump').disabled=!active||canPlace(S,S.turn);
+  $('again').hidden=!S.over||mode==='guest';
+  const [a,b]=S.score;
+  $('msg').textContent=S.over
+    ?`${S.note}。終了！ ${a===b?'引き分け':`プレイヤー${a>b?1:2}の勝ち`}（${a}対${b}）`
+    :`${S.note}。${mode==='local'?`プレイヤー${S.turn+1}の番`:S.turn===me?'あなたの番':'相手の番'}`;
+  if(mode==='cpu')$('msg').textContent=$('msg').textContent.replaceAll('プレイヤー2','CPU').replaceAll('プレイヤー1','あなた');
+}
+const say=t=>$('msg').textContent=t;
+function lost(){say('接続が切れました。ページを再読み込みして部屋を作り直してください。')}
+
+$('host').onclick=()=>{
+  if(!window.Peer)return say('通信ライブラリを読み込めません。ネット接続を確認してください。');
+  const code=Array.from({length:6},()=>'ABCDEFGHJKMNPQRSTUVWXYZ23456789'[Math.random()*31|0]).join('');
+  $('lobby').hidden=true;say('部屋を準備中…');
+  mode='host';me=0;peer=new Peer(PREFIX+code);
+  peer.on('open',()=>say(`部屋コード：${code}　相手に伝えて、参加を待ってください。`));
+  peer.on('error',e=>say(`接続エラー（${e.type}）。再読み込みしてやり直してください。`));
+  peer.on('connection',c=>{
+    if(conn){c.on('open',()=>c.close());return}
+    conn=c;
+    c.on('open',()=>{S=newGame();sync()});
+    c.on('data',a=>act(1,a));
+    c.on('close',lost);
+  });
+};
+$('join').onclick=()=>{
+  if(!window.Peer)return say('通信ライブラリを読み込めません。ネット接続を確認してください。');
+  const code=$('code').value.trim().toUpperCase();
+  if(code.length!==6)return say('6文字の部屋コードを入力してください。');
+  mode='guest';me=1;say('接続中…');peer=new Peer();
+  peer.on('error',e=>say(`接続できません（${e.type}）。コードを確認して再読み込みしてください。`));
+  peer.on('open',()=>{
+    conn=peer.connect(PREFIX+code,{reliable:true,serialization:'json'});
+    conn.on('data',s=>{S=s;sel=null;render()});
+    conn.on('close',lost);
+  });
+};
+$('local').onclick=()=>{mode='local';S=newGame();render()};
+$('cpu').onclick=()=>{mode='cpu';me=0;S=newGame();sync()};
+$('trade').onclick=()=>send({type:'trade',id:sel});
+$('dump').onclick=()=>send({type:'dump'});
+$('again').onclick=()=>{S=newGame();sync()};
+</script>
+</body>
+</html>
